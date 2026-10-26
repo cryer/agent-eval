@@ -4,6 +4,7 @@ without needing an API key. It shows the instrumentation contract:
 - tool spans with tool.name
 Replace `agent` with a real model call in later phases.
 
+
 Note: the deterministic branching here intentionally mirrors what a
 policy-following support agent should do, so the demo cases stay stable.
 """
