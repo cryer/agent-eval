@@ -1,4 +1,4 @@
-# 人工标注金标集：用于校准 LLM-as-judge 与人的一致率 。
+# 人工标注金标集：用于校准 LLM-as-judge 与人的一致率  。
 # label 是人工判断：该 output 是否满足 rubric。
 # g3 / g4 是故意设计的困难样本——基于关键词的 stub judge 会判错，
 # 用来演示为什么 judge 必须先校准再当门禁。
