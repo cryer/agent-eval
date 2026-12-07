@@ -125,6 +125,7 @@ jobs:
           mkdir -p reports
           python -m agent_eval.cli compare baseline candidate --db eval.db \
             --min-cases 12 \
+            --max-cost-increase 0.2 \
             --json-out reports/compare.json
         # exit 1 = invalid, 2 = regression, 3 = inconclusive; all block
 

@@ -5,6 +5,8 @@ import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
+from opentelemetry import trace
+from opentelemetry.util import _once
 
 from agent_eval.cli import main
 from agent_eval.storage import Storage
@@ -26,10 +28,22 @@ def trust_agents(monkeypatch):
     def chat(messages):
         return "safe reply"
 
+    def cheap(text):
+        with trace.get_tracer("trust-gate-test").start_as_current_span("llm.chat") as span:
+            span.set_attribute("gen_ai.usage.cost_usd", 0.01)
+        return "hello world"
+
+    def costly(text):
+        with trace.get_tracer("trust-gate-test").start_as_current_span("llm.chat") as span:
+            span.set_attribute("gen_ai.usage.cost_usd", 0.05)
+        return "hello world"
+
     mod.good = good
     mod.bad = bad
     mod.exploding = exploding
     mod.chat = chat
+    mod.cheap = cheap
+    mod.costly = costly
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
     return mod
 
@@ -213,6 +227,38 @@ def test_valid_compare_writes_json(tmp_path, db_path, trust_agents):
     assert report["verdict"] == "no_meaningful_regression"
     assert report["metrics"]["common_cases"] == 2
     assert len(report["executions"]["A"]) == 1
+
+
+def test_cost_gate_blocks_real_traced_cost_regression(tmp_path, db_path, trust_agents, capsys):
+    cases = write_cases(tmp_path)
+    assert run_cases(db_path, cases, "A", agent="cheap") == 0
+    trace._TRACER_PROVIDER = None
+    trace._TRACER_PROVIDER_SET_ONCE = _once.Once()
+    assert run_cases(db_path, cases, "B", agent="costly") == 0
+    output = tmp_path / "cost-compare.json"
+    rc = main(
+        [
+            "compare",
+            "A",
+            "B",
+            "--db",
+            db_path,
+            "--min-cases",
+            "2",
+            "--max-cost-increase",
+            "0.2",
+            "--json-out",
+            str(output),
+        ]
+    )
+    assert rc == 2
+    assert "cost/case" in capsys.readouterr().out
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 3
+    assert report["verdict"] == "significant_regression"
+    assert report["resources"]["cost_usd"]["mean_a"] == pytest.approx(0.01)
+    assert report["resources"]["cost_usd"]["mean_b"] == pytest.approx(0.05)
+    assert all(case["cost_usd_a"] == pytest.approx(0.01) for case in report["cases"])
 
 
 def test_simulation_agent_error_isolated_and_returned_as_three(

@@ -1,9 +1,64 @@
 from __future__ import annotations
 
+import math
 from collections import Counter
 
 from .stats import classify_delta, mcnemar_exact, paired_bootstrap
 from .storage import Storage
+
+
+def _case_means(rows: list[dict], field: str) -> dict[str, float]:
+    grouped: dict[str, list[float]] = {}
+    for row in rows:
+        grouped.setdefault(row["case_id"], []).append(float(row.get(field, 0.0)))
+    return {case_id: sum(values) / len(values) for case_id, values in grouped.items()}
+
+
+def _compare_resource(
+    rows_a: list[dict],
+    rows_b: list[dict],
+    common: list[str],
+    field: str,
+    *,
+    max_relative_increase: float | None,
+    max_absolute_increase: float | None,
+    alpha: float,
+    n_boot: int,
+    seed: int,
+) -> dict | None:
+    if max_relative_increase is None and max_absolute_increase is None:
+        return None
+    means_a = _case_means(rows_a, field)
+    means_b = _case_means(rows_b, field)
+    values_a = [means_a[case_id] for case_id in common]
+    values_b = [means_b[case_id] for case_id in common]
+    mean, low, high = paired_bootstrap(values_a, values_b, n_boot, seed, alpha)
+    baseline = sum(values_a) / len(values_a)
+    candidate = sum(values_b) / len(values_b)
+    relative_limit = max_relative_increase or 0.0
+    absolute_limit = max_absolute_increase or 0.0
+    allowed_delta = baseline * relative_limit + absolute_limit
+    if low > allowed_delta and not math.isclose(
+        low, allowed_delta, rel_tol=1e-12, abs_tol=1e-12
+    ):
+        verdict = "significant_regression"
+    elif high < allowed_delta or math.isclose(
+        high, allowed_delta, rel_tol=1e-12, abs_tol=1e-12
+    ):
+        verdict = "no_meaningful_regression"
+    else:
+        verdict = "inconclusive"
+    return {
+        "mean_a": baseline,
+        "mean_b": candidate,
+        "delta": mean,
+        "relative_delta": mean / baseline if baseline else None,
+        "confidence_interval": [low, high],
+        "max_relative_increase": relative_limit,
+        "max_absolute_increase": absolute_limit,
+        "allowed_delta": allowed_delta,
+        "verdict": verdict,
+    }
 
 
 def analyze_run_results(
@@ -15,6 +70,10 @@ def analyze_run_results(
     alpha: float = 0.05,
     n_boot: int = 10000,
     seed: int = 0,
+    max_cost_increase: float | None = None,
+    max_cost_increase_usd: float | None = None,
+    max_latency_increase: float | None = None,
+    max_latency_increase_ms: float | None = None,
 ) -> dict:
     if min_cases < 1:
         raise ValueError("min_cases must be at least 1")
@@ -22,6 +81,15 @@ def analyze_run_results(
         raise ValueError("alpha must be between 0 and 1")
     if n_boot < 1:
         raise ValueError("bootstrap must be at least 1")
+    resource_limits = {
+        "max_cost_increase": max_cost_increase,
+        "max_cost_increase_usd": max_cost_increase_usd,
+        "max_latency_increase": max_latency_increase,
+        "max_latency_increase_ms": max_latency_increase_ms,
+    }
+    for name, value in resource_limits.items():
+        if value is not None and value < 0:
+            raise ValueError(f"{name} must be non-negative")
 
     def pass_rates(rows: list[dict]) -> dict[str, float]:
         grouped: dict[str, list[bool]] = {}
@@ -36,20 +104,62 @@ def analyze_run_results(
     values_b = [rates_b[case_id] for case_id in common]
     mean, low, high = paired_bootstrap(values_a, values_b, n_boot, seed, alpha)
     verdict = classify_delta(mean, low, high, min_delta)
+    resources = {}
+    for field, relative_limit, absolute_limit in (
+        ("cost_usd", max_cost_increase, max_cost_increase_usd),
+        ("duration_ms", max_latency_increase, max_latency_increase_ms),
+    ):
+        resource = _compare_resource(
+            rows_a,
+            rows_b,
+            common,
+            field,
+            max_relative_increase=relative_limit,
+            max_absolute_increase=absolute_limit,
+            alpha=alpha,
+            n_boot=n_boot,
+            seed=seed,
+        )
+        if resource is not None:
+            resources[field] = resource
+
     gate_reasons = []
     if len(common) < min_cases:
         verdict = "inconclusive"
         gate_reasons.append(f"only {len(common)} common cases; require at least {min_cases}")
+    else:
+        resource_verdicts = [r["verdict"] for r in resources.values()]
+        if verdict != "significant_regression" and "significant_regression" in resource_verdicts:
+            verdict = "significant_regression"
+        elif verdict != "significant_regression" and "inconclusive" in resource_verdicts:
+            verdict = "inconclusive"
+    for field, resource in resources.items():
+        if resource["verdict"] == "significant_regression":
+            gate_reasons.append(f"{field}: confirmed increase beyond the allowed margin")
+        elif resource["verdict"] == "inconclusive":
+            gate_reasons.append(f"{field}: confidence interval crosses the allowed increase")
     sample_counts = [Counter(row["case_id"] for row in rows) for rows in (rows_a, rows_b)]
     single_sample = all(
         counts[case_id] == 1 for counts in sample_counts for case_id in common
     )
     regression_flips = sum(a == 1.0 and b == 0.0 for a, b in zip(values_a, values_b))
     improvement_flips = sum(a == 0.0 and b == 1.0 for a, b in zip(values_a, values_b))
+    resource_means = {
+        field: (_case_means(rows_a, field), _case_means(rows_b, field))
+        for field in resources
+    }
+    cases = []
+    for case_id in common:
+        case = {"id": case_id, "pass_rate_a": rates_a[case_id], "pass_rate_b": rates_b[case_id]}
+        for field, (means_a, means_b) in resource_means.items():
+            case[f"{field}_a"] = means_a[case_id]
+            case[f"{field}_b"] = means_b[case_id]
+        cases.append(case)
     return {
         "verdict": verdict,
         "return_code": {"significant_regression": 2, "inconclusive": 3}.get(verdict, 0),
         "gate_reasons": gate_reasons,
+        "resources": resources,
         "metrics": {
             "common_cases": len(common),
             "mean_pass_rate_delta": mean,
@@ -66,10 +176,7 @@ def analyze_run_results(
             if single_sample
             else None,
         },
-        "cases": [
-            {"id": case_id, "pass_rate_a": rates_a[case_id], "pass_rate_b": rates_b[case_id]}
-            for case_id in common
-        ],
+        "cases": cases,
     }
 
 

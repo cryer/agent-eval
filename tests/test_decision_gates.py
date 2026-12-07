@@ -61,6 +61,104 @@ class TestStatisticalDecision:
         assert first["metrics"]["bootstrap_samples"] == 200
 
 
+def resource_rows(costs, latencies=None):
+    if latencies is None:
+        latencies = [0.0] * len(costs)
+    return [
+        {
+            "case_id": f"c{index}",
+            "passed": True,
+            "cost_usd": cost,
+            "duration_ms": latencies[index],
+        }
+        for index, cost in enumerate(costs)
+    ]
+
+
+class TestResourceDecision:
+    def test_cost_regression_blocks_when_quality_is_stable(self):
+        analysis = analyze_run_results(
+            resource_rows([0.1, 0.2]),
+            resource_rows([0.3, 0.4]),
+            min_cases=2,
+            max_cost_increase=0.2,
+        )
+        assert analysis["verdict"] == "significant_regression"
+        assert analysis["return_code"] == 2
+        resource = analysis["resources"]["cost_usd"]
+        assert resource["mean_a"] == pytest.approx(0.15)
+        assert resource["mean_b"] == pytest.approx(0.35)
+        assert resource["allowed_delta"] == pytest.approx(0.03)
+        assert resource["verdict"] == "significant_regression"
+
+    def test_cost_increase_within_margin_passes(self):
+        analysis = analyze_run_results(
+            resource_rows([0.1, 0.2]),
+            resource_rows([0.11, 0.22]),
+            min_cases=2,
+            max_cost_increase=0.2,
+        )
+        assert analysis["return_code"] == 0
+        assert analysis["resources"]["cost_usd"]["verdict"] == "no_meaningful_regression"
+
+    def test_uncertain_cost_increase_is_inconclusive(self):
+        analysis = analyze_run_results(
+            resource_rows([1.0, 1.0]),
+            resource_rows([1.0, 3.0]),
+            min_cases=2,
+            max_cost_increase=0.2,
+        )
+        assert analysis["verdict"] == "inconclusive"
+        assert analysis["return_code"] == 3
+        assert "cost_usd" in " ".join(analysis["gate_reasons"])
+
+    def test_absolute_cost_tolerance_supports_zero_baseline(self):
+        analysis = analyze_run_results(
+            resource_rows([0.0, 0.0]),
+            resource_rows([0.001, 0.001]),
+            min_cases=2,
+            max_cost_increase_usd=0.01,
+        )
+        resource = analysis["resources"]["cost_usd"]
+        assert analysis["return_code"] == 0
+        assert resource["relative_delta"] is None
+        assert resource["allowed_delta"] == 0.01
+
+    def test_latency_gate_averages_samples_within_each_case(self):
+        rows_a = resource_rows([0.0, 0.0, 0.0, 0.0], [100, 300, 200, 400])
+        rows_b = resource_rows([0.0, 0.0, 0.0, 0.0], [200, 500, 300, 600])
+        for rows in (rows_a, rows_b):
+            rows[0]["case_id"] = rows[1]["case_id"] = "c0"
+            rows[2]["case_id"] = rows[3]["case_id"] = "c1"
+        analysis = analyze_run_results(
+            rows_a,
+            rows_b,
+            min_cases=2,
+            max_latency_increase=0.2,
+            max_latency_increase_ms=10,
+        )
+        resource = analysis["resources"]["duration_ms"]
+        assert resource["mean_a"] == 250
+        assert resource["mean_b"] == 400
+        assert resource["allowed_delta"] == 60
+        assert analysis["return_code"] == 2
+        assert analysis["cases"][0]["duration_ms_a"] == 200
+        assert analysis["cases"][0]["duration_ms_b"] == 350
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_cost_increase": -0.1},
+            {"max_cost_increase_usd": -0.01},
+            {"max_latency_increase": -0.1},
+            {"max_latency_increase_ms": -1},
+        ],
+    )
+    def test_invalid_resource_limits_raise(self, kwargs):
+        with pytest.raises(ValueError, match="non-negative"):
+            analyze_run_results(result_rows([1]), result_rows([1]), **kwargs)
+
+
 class TestCalibrationAdmission:
     def metrics(self, **overrides):
         values = {
@@ -279,6 +377,8 @@ class TestCalibrationCliGate:
             ["compare", "A", "B", "--min-cases", "0"],
             ["compare", "A", "B", "--min-delta", "-0.1"],
             ["compare", "A", "B", "--alpha", "1"],
+            ["compare", "A", "B", "--max-cost-increase", "-0.1"],
+            ["compare", "A", "B", "--max-latency-increase-ms", "-1"],
             ["calibrate", "--golden", "x", "--judge-backend", "stub", "--max-fpr", "2"],
         ],
     )

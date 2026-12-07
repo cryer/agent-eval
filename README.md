@@ -42,7 +42,9 @@ any agent change → replay baseline/candidate → calibrated clustered bootstra
   (`command_exit`, diff size limits) — the SWE-bench FAIL_TO_PASS pattern.
 - **Statistical gate** — bootstrap whole cases, not individual correlated samples.
   A minimum important regression margin and confidence interval yield pass,
-  regression or inconclusive; single-sample McNemar is diagnostic only.
+  regression or inconclusive; single-sample McNemar is diagnostic only. Optional
+  paired cost/latency gates catch changes that preserve quality but get slower or
+  more expensive.
 - **Trustworthy run manifests** — Git, dataset, model and judge configuration are
   recorded; execution errors stay distinct from assertion failures. `compare`
   rejects incomplete or incompatible runs before doing any statistics.
@@ -115,7 +117,8 @@ version runs the target worktree's agent as `baseline` and the PR agent as
 `candidate`. Both share run ids in one SQLite DB. Before statistics, `compare`
 checks manifests, case sets, dataset hashes, sample counts, judge/user config
 and sample status. Production judge gates should add `--require-calibration`;
-a missing or rejected latest calibration is invalid.
+a missing or rejected latest calibration is invalid. The offline example workflow
+also enables a 20% cost-increase gate; latency remains opt-in to avoid runner noise.
 
 For delta `B-A` and `--min-delta` (default 0.05), a CI upper bound below -0.05
 is an important regression (2); a lower bound at/above -0.05 is a pass (0);
@@ -123,6 +126,15 @@ a crossing interval is inconclusive (3). Fewer than `--min-cases` (default 50)
 is also inconclusive. **Inconclusive is neither proof of regression nor evidence
 of safety**: add independent cases and inspect changed cases/traces rather than
 weakening thresholds just to make CI green.
+
+Resource gates are opt-in. For example, `--max-cost-increase 0.2` allows a 20%
+mean per-case cost increase, and `--max-latency-increase 0.2` does the same for
+latency. Add `--max-cost-increase-usd` or `--max-latency-increase-ms` for an
+absolute per-case tolerance (also usable alone, including with a zero baseline).
+The allowed delta is baseline mean × relative limit + absolute limit. A CI above
+that limit blocks with 2, a CI entirely within it passes, and a crossing interval
+is inconclusive (3). These comparisons use the same case-clustered bootstrap;
+cost gating requires `gen_ai.usage.cost_usd` instrumentation.
 
 `run` / `simulate` exit codes: 0 = all passed, 1 = assertion failure,
 3 = execution error. `compare`: 0 = pass, 1 = invalid, 2 = regression,
@@ -139,7 +151,7 @@ src/agent_eval/   tracing · storage · assertions · judge · retry · calibrat
                   stats · simulation · diff · distill · manifest · compare
                   reporting · runner · cli
 examples/         toy + real (Kimi K3) agents, cases, scenarios, golden set
-tests/            289 offline pytest tests
+tests/            301 offline pytest tests
 ```
 
 ## License

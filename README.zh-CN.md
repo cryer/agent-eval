@@ -36,7 +36,8 @@ schema、重构 agent 循环代码，同样可能让行为漂移。单元测试�
   FAIL_TO_PASS 模式。
 - **统计门禁**：多次采样按 case 聚类 bootstrap，不把 k 次采样当独立 case。
   以最小重要回归阈值和置信区间判定放行、回归或证据不足；单采样 McNemar
-  只作辅助诊断，不再决定门禁。
+  只作辅助诊断，不再决定门禁。可选的成本/延迟配对门禁能抓住"质量没变，
+  但更慢、更贵"的回归。
 - **可信执行清单**：记录 Git、数据集、模型和 judge 配置；agent/judge 异常与
   断言失败分开。`compare` 先拒绝不完整、采样数或数据集不一致的运行，避免假绿。
 - **CI 报告**：`run` / `simulate` 支持 JSON 与 JUnit XML，`compare` / `calibrate`
@@ -104,13 +105,21 @@ python -m agent_eval.cli run --cases examples/cases_coding.yaml \
 执行目标分支 worktree 中的 `baseline` agent 和 PR 中的 `candidate` agent。
 两边共用 SQLite run id。`compare` 在统计前检查执行清单、case 集合、数据集
 哈希、采样数、judge/模拟用户配置和样本状态。真实 judge 管线还应加
-`--require-calibration`；缺失或被拒绝的最新校准会返回 1。
+`--require-calibration`；缺失或被拒绝的最新校准会返回 1。离线示例 workflow
+还启用了 20% 成本上涨门禁；延迟门禁保持可选，避免 runner 抖动干扰。
 
 统计判定看平均通过率差 `B-A` 及其置信区间，`--min-delta` 默认 0.05：
 区间上界 `< -0.05` = 重要回归（2）；区间下界 `>= -0.05` = 没有重要回归（0）；
 跨过该边界 = 证据不足（3）。case 少于 `--min-cases`（默认 50）也为证据不足。
 **证据不足不等于发现回归，也不等于安全放行**：应优先补独立 case，再看变差的
 case 和轨迹；不要只为变绿而调大阈值或降低样本要求。
+
+资源门禁按需开启：`--max-cost-increase 0.2` 允许每 case 平均成本上涨 20%，
+`--max-latency-increase 0.2` 对延迟同理；`--max-cost-increase-usd` 和
+`--max-latency-increase-ms` 提供额外的绝对容差，也可单独使用（包括基线为 0
+的情况）。允许增量 = 基线均值 × 相对阈值 + 绝对容差。置信区间下界超过允许
+增量则返回 2，上界不超过允许增量则放行，跨过边界返回 3。资源比较同样按
+case 聚类 bootstrap；成本门禁要求 agent 埋点包含 `gen_ai.usage.cost_usd`。
 
 `run` / `simulate` 退出码：0 = 全通过，1 = 有断言失败，3 = 有执行异常。
 `compare`：0 = 放行，1 = 无效，2 = 重要回归，3 = 证据不足；`calibrate`：
@@ -125,7 +134,7 @@ src/agent_eval/   tracing · storage · assertions · judge · retry · calibrat
                   stats · simulation · diff · distill · manifest · compare
                   reporting · runner · cli
 examples/         toy + 真实（Kimi K3）agent、case、场景、金标集
-tests/            289 个离线 pytest 测试
+tests/            301 个离线 pytest 测试
 ```
 
 ## 许可证

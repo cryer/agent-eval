@@ -330,7 +330,7 @@ def _cmd_calibrate(args) -> int:
 def _cmd_compare(args) -> int:
     storage = Storage(args.db)
     report = {
-        "schema_version": 2,
+        "schema_version": 3,
         "run_a": args.run_a,
         "run_b": args.run_b,
         "alpha": args.alpha,
@@ -365,6 +365,10 @@ def _cmd_compare(args) -> int:
             alpha=args.alpha,
             n_boot=args.bootstrap,
             seed=args.seed,
+            max_cost_increase=args.max_cost_increase,
+            max_cost_increase_usd=args.max_cost_increase_usd,
+            max_latency_increase=args.max_latency_increase,
+            max_latency_increase_ms=args.max_latency_increase_ms,
         )
         report.update(analysis)
         report["valid"] = True
@@ -387,6 +391,27 @@ def _cmd_compare(args) -> int:
             f"\nmean pass-rate delta (B-A): {mean:+.3f}  {confidence:g}% CI"
             f" [{low:+.3f}, {high:+.3f}]  min_delta={args.min_delta:.3f}"
         )
+        for field, resource in analysis["resources"].items():
+            low, high = resource["confidence_interval"]
+            status = resource["verdict"].replace("_", " ").upper()
+            if field == "cost_usd":
+                values = (
+                    f"${resource['mean_a']:.6f} -> ${resource['mean_b']:.6f}",
+                    f"+${resource['allowed_delta']:.6f}",
+                    f"[${low:+.6f}, ${high:+.6f}]",
+                )
+                label = "cost/case"
+            else:
+                values = (
+                    f"{resource['mean_a']:.1f}ms -> {resource['mean_b']:.1f}ms",
+                    f"+{resource['allowed_delta']:.1f}ms",
+                    f"[{low:+.1f}, {high:+.1f}]ms",
+                )
+                label = "latency/case"
+            print(
+                f"{label}: {values[0]}  allowed delta {values[1]}  "
+                f"{confidence:g}% CI {values[2]}  {status}"
+            )
         if metrics["mcnemar_p_value"] is not None:
             print(
                 f"McNemar (diagnostic only): {metrics['mcnemar_regression_flips']} regression"
@@ -592,6 +617,30 @@ def main(argv: list[str] | None = None) -> int:
         default=50,
         help="minimum paired cases required for a conclusive gate",
     )
+    cmp_p.add_argument(
+        "--max-cost-increase",
+        type=float,
+        default=None,
+        help="maximum relative mean cost increase per case (0.2 = 20%%); enables the cost gate",
+    )
+    cmp_p.add_argument(
+        "--max-cost-increase-usd",
+        type=float,
+        default=None,
+        help="additional absolute cost tolerance per case in USD; may be used alone",
+    )
+    cmp_p.add_argument(
+        "--max-latency-increase",
+        type=float,
+        default=None,
+        help="maximum relative mean latency increase per case (0.2 = 20%%); enables the latency gate",
+    )
+    cmp_p.add_argument(
+        "--max-latency-increase-ms",
+        type=float,
+        default=None,
+        help="additional absolute latency tolerance per case in ms; may be used alone",
+    )
     cmp_p.add_argument("--bootstrap", type=int, default=10000, help="paired bootstrap resamples")
     cmp_p.add_argument("--seed", type=int, default=0, help="bootstrap random seed")
     cmp_p.add_argument(
@@ -642,6 +691,15 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--min-cases must be at least 1")
         if args.bootstrap < 1:
             parser.error("--bootstrap must be at least 1")
+        for name in (
+            "max_cost_increase",
+            "max_cost_increase_usd",
+            "max_latency_increase",
+            "max_latency_increase_ms",
+        ):
+            value = getattr(args, name)
+            if value is not None and value < 0:
+                parser.error(f"--{name.replace('_', '-')} must be non-negative")
     if args.command == "calibrate":
         if args.min_samples < 1 or args.min_per_class < 1:
             parser.error("calibration sample thresholds must be at least 1")
